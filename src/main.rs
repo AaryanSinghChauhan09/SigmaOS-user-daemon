@@ -1,164 +1,64 @@
-//! SigmaOS-user-daemon — CLI over the persistent daemon store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-user-units — user unit inventory CLI.
 //!
-//! Commands:
-//!   daemon add <id> <name> [kind] [detail]
-//!   daemon list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_USER_DAEMON_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/user-daemon.db`.
+//! Usage: sigmaos-user-units list|enablement|non-enableable [dir]
+//! Env SIGMAOS_HOME overrides $HOME for dir resolution.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use user_daemon as lib;
 
-use user_daemon::{Daemon, Event, UserDaemon};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-user-daemon: {msg}");
-    ExitCode::FAILURE
-}
-
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-user-daemon [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 daemon add <id> <name> [kind] [detail]\n\
-         \x20 daemon list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_USER_DAEMON_STORE")
+fn dirs() -> Vec<PathBuf> {
+    let home = std::env::var("SIGMAOS_HOME")
         .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/user-daemon.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/user-daemon.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("user-daemon.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
+        .or_else(|_| std::env::var("HOME").map(PathBuf::from))
+        .unwrap_or_else(|_| PathBuf::from("/"));
+    lib::unit_dirs(&home)
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn collect() -> Vec<lib::Unit> {
+    let mut out = Vec::new();
+    for d in dirs() {
+        out.extend(lib::scan_dir(&d));
+    }
+    out
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: sigmaos-user-units <list|enablement|non-enableable>");
+        return ExitCode::from(2);
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match UserDaemon::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "daemon" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_daemon(Daemon {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match args[1].as_str() {
+        "list" => {
+            let units = collect();
+            for u in &units {
+                let en = lib::is_enabled(&u.name).unwrap_or_else(|| "-".into());
+                let ac = lib::is_active(&u.name).unwrap_or_else(|| "-".into());
+                println!("{:<40} {:<12} {:<12} {}", u.name, en, ac, u.description);
             }
-            Some("list") => {
-                for it in store.daemons() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("daemons: {}", store.daemon_count());
-            println!("events: {}", store.event_count());
+            println!("{} unit(s)", units.len());
+            ExitCode::SUCCESS
         }
-        _ => usage(),
-    }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
+        "enablement" => {
+            let units = collect();
+            for (state, n) in lib::enablement_map(&units) {
+                println!("{n:>4} {state}");
+            }
+            ExitCode::SUCCESS
+        }
+        "non-enableable" => {
+            let units = collect();
+            for u in lib::non_enableable(&units) {
+                println!("{} (no WantedBy)", u.name);
+            }
+            println!("{} non-enableable", lib::non_enableable(&units).len());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("usage: sigmaos-user-units <list|enablement|non-enableable>");
+            ExitCode::from(2)
         }
     }
-    ExitCode::SUCCESS
 }

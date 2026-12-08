@@ -1,240 +1,181 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-user-daemon: user daemon component model.
+//! SigmaOS-user-daemon — per-user systemd unit management.
 //!
-//! Real implementation: daemons, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Discovers ~/.config/systemd/user units, parses [Unit]/[Service]/
+//! [Install] sections, and reports enablement/state via
+//! `systemctl --user`.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Daemon {
-    pub id: String,
+#[derive(Debug, Clone, Default)]
+pub struct Unit {
     pub name: String,
-    pub kind: String,
-    pub detail: String,
+    pub description: String,
+    pub after: Vec<String>,
+    pub wants: Vec<String>,
+    pub requires: Vec<String>,
+    pub exec_start: Vec<String>,
+    pub restart: Option<String>,
+    pub wanted_by: Vec<String>,
+    pub path: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum UserDaemonError {
-    EmptyDaemonName,
-    DuplicateDaemon(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for UserDaemonError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyDaemonName => write!(f, "daemon name must not be empty"),
-            Self::DuplicateDaemon(id) => write!(f, "duplicate daemon {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Parse a .service unit file (simplified INI).
+pub fn parse_unit(text: &str, path: &Path) -> Unit {
+    let mut u = Unit {
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: path.to_path_buf(),
+        ..Default::default()
+    };
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
         }
-    }
-}
-
-impl std::error::Error for UserDaemonError {}
-
-pub struct UserDaemon {
-    pub name: String,
-    daemons: BTreeMap<String, Daemon>,
-    events: BTreeMap<String, Event>,
-}
-
-impl UserDaemon {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            daemons: BTreeMap::new(),
-            events: BTreeMap::new(),
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_lowercase();
+            continue;
         }
-    }
-
-    pub fn add_daemon(&mut self, item: Daemon) -> Result<(), UserDaemonError> {
-        if item.name.trim().is_empty() {
-            return Err(UserDaemonError::EmptyDaemonName);
-        }
-        let id = item.id.clone();
-        if self.daemons.contains_key(&id) {
-            return Err(UserDaemonError::DuplicateDaemon(id.clone()));
-        }
-        self.daemons.insert(id, item);
-        Ok(())
-    }
-
-    pub fn daemon_count(&self) -> usize {
-        self.daemons.len()
-    }
-
-    pub fn get_daemon(&self, id: &str) -> Option<&Daemon> {
-        self.daemons.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), UserDaemonError> {
-        if event.subject.trim().is_empty() {
-            return Err(UserDaemonError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn daemons(&self) -> impl Iterator<Item = &Daemon> {
-        self.daemons.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.daemons.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, UserDaemonError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(UserDaemonError::Io(e)),
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || UserDaemonError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_daemon(Daemon {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
+        let k = k.trim().to_lowercase();
+        let v = v.trim().to_string();
+        match (section.as_str(), k.as_str()) {
+            ("unit", "description") => u.description = v,
+            ("unit", "after") => u.after = split_list(&v),
+            ("unit", "wants") => u.wants = split_list(&v),
+            ("unit", "requires") => u.requires = split_list(&v),
+            ("service", "execstart") => u.exec_start.push(v),
+            ("service", "restart") => u.restart = Some(v),
+            ("install", "wantedby") => u.wanted_by = split_list(&v),
+            _ => {}
         }
-        Ok(store)
     }
+    u
+}
+
+fn split_list(v: &str) -> Vec<String> {
+    v.split_whitespace().map(str::to_string).collect()
+}
+
+/// Scan a user unit dir for .service/.timer/.socket files.
+pub fn scan_dir(dir: &Path) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !matches!(ext, "service" | "timer" | "socket" | "path") {
+            continue;
+        }
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            out.push(parse_unit(&t, &p));
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Default user unit dirs (system + user).
+pub fn unit_dirs(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".config/systemd/user"),
+        PathBuf::from("/etc/systemd/user"),
+        PathBuf::from("/usr/lib/systemd/user"),
+    ]
+}
+
+/// `systemctl --user is-enabled <unit>` state.
+pub fn is_enabled(unit: &str) -> Option<String> {
+    let out = std::process::Command::new("systemctl")
+        .args(["--user", "is-enabled", unit])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// `systemctl --user is-active <unit>` state.
+pub fn is_active(unit: &str) -> Option<String> {
+    let out = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", unit])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Enablement histogram across scanned units.
+pub fn enablement_map(units: &[Unit]) -> BTreeMap<String, usize> {
+    let mut m = BTreeMap::new();
+    for u in units {
+        let st = is_enabled(&u.name).unwrap_or_else(|| "unknown".into());
+        *m.entry(st).or_insert(0) += 1;
+    }
+    m
+}
+
+/// Units with no [Install] WantedBy (can't be enabled).
+pub fn non_enableable(units: &[Unit]) -> Vec<&Unit> {
+    units.iter().filter(|u| u.wanted_by.is_empty()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_daemon(id: &str, name: &str) -> Daemon {
-        Daemon {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_unit_sections() {
+        let t = "[Unit]\nDescription=My Daemon\nAfter=network.target\nWants=dbus.service\n\n\
+                 [Service]\nExecStart=/usr/bin/mydaemon --flag\nRestart=on-failure\n\n\
+                 [Install]\nWantedBy=default.target\n";
+        let d = std::env::temp_dir().join(format!("sigmaos-ud-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("mydaemon.service");
+        std::fs::write(&p, t).unwrap();
+        let u = parse_unit(t, &p);
+        assert_eq!(u.name, "mydaemon.service");
+        assert_eq!(u.description, "My Daemon");
+        assert_eq!(u.after, vec!["network.target"]);
+        assert_eq!(u.exec_start.len(), 1);
+        assert_eq!(u.restart.as_deref(), Some("on-failure"));
+        assert_eq!(u.wanted_by, vec!["default.target"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn test_create() {
-        let m = UserDaemon::new("UserDaemon");
-        assert_eq!(m.name, "UserDaemon");
-        assert_eq!(m.daemon_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn scan_dir_finds_units() {
+        let d = std::env::temp_dir().join(format!("sigmaos-ud-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
+        std::fs::write(d.join("b.timer"), "[Timer]\nOnBootSec=1min\n").unwrap();
+        std::fs::write(d.join("ignore.txt"), "x").unwrap();
+        let v = scan_dir(&d);
+        assert_eq!(v.len(), 2);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn test_add_daemon() {
-        let mut m = UserDaemon::new("UserDaemon");
-        m.add_daemon(sample_daemon("a1", "Alpha")).unwrap();
-        assert_eq!(m.daemon_count(), 1);
-        assert!(m.get_daemon("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = UserDaemon::new("UserDaemon");
-        assert!(m.add_daemon(sample_daemon("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = UserDaemon::new("UserDaemon");
-        m.add_daemon(sample_daemon("x", "One")).unwrap();
-        assert!(m.add_daemon(sample_daemon("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = UserDaemon::new("UserDaemon");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn non_enableable_detected() {
+        let u = Unit {
+            wanted_by: vec![],
+            ..Default::default()
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        assert_eq!(non_enableable(&[u]).len(), 1);
     }
 }
