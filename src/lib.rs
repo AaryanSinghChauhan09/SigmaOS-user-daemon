@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-user-daemon — per-user systemd unit management.
 //!
 //! Discovers ~/.config/systemd/user units, parses [Unit]/[Service]/
