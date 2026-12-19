@@ -1,6 +1,6 @@
 ---
 name: sigmaos-user-daemon-maintenance
-description: Maintain SigmaOS-user-daemon (system): User daemon component for SigmaOS
+description: "Maintain SigmaOS-user-daemon (system): User daemon component for SigmaOS"
 ---
 
 # SigmaOS-user-daemon Maintenance & Parity Skill
