@@ -3,7 +3,7 @@ name = "SigmaOS-user-daemon"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "User daemon component for SigmaOS"
+description = "per-user systemd unit management"
 upstream = []
 
 [contract]
