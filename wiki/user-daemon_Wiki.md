@@ -1,6 +1,6 @@
 # SigmaOS-user-daemon Component Wiki
 
-User daemon component for SigmaOS
+per-user systemd unit management
 
 ## Component contract
 
