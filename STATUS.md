@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** User daemon component for SigmaOS
+- **Description:** per-user systemd unit management
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-user-daemon` · Version `0.1.0` · Kind `daemon` · Category `System Services`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

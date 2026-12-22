@@ -1,6 +1,6 @@
 # SigmaOS-user-daemon
 
-- **Description:** User daemon component for SigmaOS
+- **Description:** per-user systemd unit management
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~247 non-empty LOC
 - **Tests:** `tests/` present
