@@ -4,7 +4,7 @@ per-user systemd unit management
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-user-daemon`
 - **Depends on:** SigmaOS-system
 - **Maturity:** Implemented
 - **Language:** rust
